@@ -222,6 +222,28 @@ interface IBridge {
     event DailyLimitSet(bytes32 indexed token, address indexed relayer, uint256 indexed newLimit, uint256 oldLimit);
 
     /**
+     * @notice Emitted when the deposit side of the bridge is paused or resumed.
+     * @param account The address that made the change.
+     * @param paused True if deposits are now blocked.
+     */
+    event DepositsPausedSet(address indexed account, bool indexed paused);
+
+    /**
+     * @notice Emitted when the withdrawal side of the bridge is paused or resumed.
+     * @param account The address that made the change.
+     * @param paused True if withdrawals are now blocked.
+     */
+    event WithdrawalsPausedSet(address indexed account, bool indexed paused);
+
+    /**
+     * @notice Emitted when the MULTISIG address sets the gas forwarded with native coin payouts in `receiveTokens`.
+     * @param account The address that set the gas limit.
+     * @param newGasLimit The new gas limit.
+     * @param oldGasLimit The previous gas limit.
+     */
+    event GasLimitSet(address indexed account, uint256 indexed newGasLimit, uint256 indexed oldGasLimit);
+
+    /**
      * @notice Deposits tokens into the bridge contract.
      * This function locks or burns tokens depending on the bridging mechanism.
      * @param bridgeTokensParams The struct containing parameters for the bridging process.
@@ -231,6 +253,7 @@ interface IBridge {
     /**
      * @notice Receives tokens from the bridge contract.
      * This function unlocks or mints tokens depending on the withdrawal mechanism.
+     * Each `externalId` can be used only once, a repeated call with the same `externalId` reverts.
      * Only the address with RELAYER role can call this function.
      * @param receiveTokensParams The struct containing parameters for the receiving process.
      */
@@ -268,4 +291,32 @@ interface IBridge {
      * @param limit The daily limit amount.
      */
     function setDailyLimit(bytes32 tokenAddress, address relayer, uint256 limit) external;
+
+    /**
+     * @notice Pauses or resumes the deposit side of the bridge.
+     * While paused, `bridgeTokens` reverts. Withdrawals are unaffected, so a deposit already
+     * emitted on the counterpart chain can still be paid out.
+     * Only the address with PAUSER role can call this function.
+     * Emits a {DepositsPausedSet} event on success.
+     * @param paused True to block deposits, false to allow them.
+     */
+    function setDepositsPaused(bool paused) external;
+
+    /**
+     * @notice Pauses or resumes the withdrawal side of the bridge.
+     * While paused, `receiveTokens` reverts.
+     * Only the address with PAUSER role can call this function.
+     * Emits a {WithdrawalsPausedSet} event on success.
+     * @param paused True to block withdrawals, false to allow them.
+     */
+    function setWithdrawalsPaused(bool paused) external;
+
+    /**
+     * @notice Sets the gas forwarded with the native coin payout to the recipient in `receiveTokens`.
+     * Coin payouts revert until it is set. `withdrawGasAccumulated` and `withdrawCoinLiquidity` are not capped.
+     * Only the address with MULTISIG role can call this function.
+     * Emits a {GasLimitSet} event on success.
+     * @param newGasLimit The new gas limit, must be greater than zero.
+     */
+    function setGasLimit(uint256 newGasLimit) external;
 }

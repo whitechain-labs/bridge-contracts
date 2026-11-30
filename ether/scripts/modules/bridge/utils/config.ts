@@ -7,6 +7,17 @@ if (!relayerAddress || relayerAddress.trim() === "") {
   throw new Error(`Error: Environment variable ${hre.network.name.toUpperCase()}_RELAYER_ADDRESS is not set or empty`);
 }
 
+/**
+ * Gas forwarded with the native coin payout in `Bridge.receiveTokens` (`Bridge.gasLimit`).
+ * Enough for a smart-contract wallet such as a Safe to accept coins, low enough to stop
+ * a recipient from burning the relayer's whole transaction gas.
+ */
+export const MainnetBridgeGasLimit = (): bigint => GlobalConfig.GAS_LIMIT_50_000;
+export const SepoliaBridgeGasLimit = (): bigint => GlobalConfig.GAS_LIMIT_50_000;
+export const WhitechainBridgeGasLimit = (): bigint => GlobalConfig.GAS_LIMIT_50_000;
+export const WhitechainTestnetBridgeGasLimit = (): bigint => GlobalConfig.GAS_LIMIT_50_000;
+export const WhitechainDevnetBridgeGasLimit = (): bigint => GlobalConfig.GAS_LIMIT_50_000;
+
 export const MainnetBridgeLimits = (): DailyLimitParams[] => [
   {
     token: hre.ethers.ZeroHash, // Mainnet Ether

@@ -17,6 +17,8 @@ contract("Bridge", (accounts) => {
     const RELAYER_ADDRESS = process.env[`NILE_RELAYER_ADDRESS`] || "";
     const BRIDGE_ADDRESS = process.env[`NILE_BRIDGE_ADDRESS`] || "";
     const MAPPER_ADDRESS = process.env[`NILE_MAPPER_ADDRESS`] || "";
+    // Optional: PAUSER_ROLE is granted after deployment, so the check runs only once the address is set
+    const PAUSER_ADDRESS = process.env[`NILE_PAUSER_ADDRESS`] || "";
 
 
     if (!BRIDGE_ADDRESS || BRIDGE_ADDRESS.trim() === "" ||
@@ -53,6 +55,23 @@ contract("Bridge", (accounts) => {
             assert.equal(relayerAddress, true, "Relayer address mismatch");
         });
 
+        (PAUSER_ADDRESS.trim() === "" ? it.skip : it)("should check PAUSER_ROLE", async () => {
+            const pauserAddress = await BridgeContract.hasRole(await BridgeContract.PAUSER_ROLE(), PAUSER_ADDRESS);
+
+            assert.equal(pauserAddress, true, "Pauser address mismatch");
+        });
+
+        it("should not be frozen", async () => {
+            assert.equal(await BridgeContract.depositsPaused(), false, "Deposits are paused");
+            assert.equal(await BridgeContract.withdrawalsPaused(), false, "Withdrawals are paused");
+        });
+
+        it("should check gasLimit is set", async () => {
+            const gasLimit = BigInt((await BridgeContract.gasLimit()).toString());
+
+            assert.equal(gasLimit, GlobalConfig.GAS_LIMIT_50_000, "Gas limit mismatch, run scripts-Bridge-setup");
+        });
+
     });
 
     describe("depositTokens", async function () {
@@ -70,7 +89,8 @@ contract("Bridge", (accounts) => {
 
         it("Should be able to receiveTokens Tokens", async function () {
             newMapInfo = await utils.setMapInfo(1);
-            let externalId = ethers.encodeBytes32String("externalId");
+            // A fresh externalId on every run, the deployed contract accepts each externalId only once
+            let externalId = ethers.hexlify(ethers.randomBytes(32));
             let amount = 99999;
             const mapId = await MapperContract.withdrawAllowedTokens(newMapInfo[0], newMapInfo[5]);
 
@@ -81,6 +101,10 @@ contract("Bridge", (accounts) => {
                 utils.toBytes32(RELAYER_ADDRESS),
                 utils.toBytes32(RELAYER_ADDRESS)
             ]);
+
+            const isUsed = await BridgeContract.usedExternalIds(externalId);
+
+            assert.equal(isUsed, true, "ExternalId should be marked as used");
         });
 
     });

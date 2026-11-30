@@ -49,6 +49,12 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
     bytes32 public constant RELAYER_ROLE = keccak256("RELAYER_ROLE");
 
     /**
+     * @notice Role for the pauser address.
+     * This role is responsible only for freezing and unfreezing the deposit and withdrawal sides of the bridge.
+     */
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+
+    /**
      * @notice Accumulated gas fees paid by users during bridging.
      * Tracks the total amount of coins collected for gas compensation,
      * which can later be withdrawn by the address with EMERGENCY role and is reset after each withdrawal.
@@ -82,9 +88,32 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
     mapping(bytes32 tokenAddress => mapping(address relayer => DailyVolumeTracker)) public dailyVolumes;
 
     /**
+     * @notice Tracks which external identifiers have already been paid out to prevent replay attacks.
+     */
+    mapping(bytes32 externalId => bool isUsed) public usedExternalIds;
+
+    /**
+     * @notice True while the deposit side is frozen. Set by the PAUSER role.
+     */
+    bool public depositsPaused;
+
+    /**
+     * @notice True while the withdrawal side is frozen. Set by the PAUSER role.
+     */
+    bool public withdrawalsPaused;
+
+    /**
+     * @notice Gas forwarded with the native coin payout to the recipient in `receiveTokens`.
+     * Caps what a recipient contract can spend in its `receive` or `fallback`, so a recipient cannot
+     * consume the whole relayer transaction gas or return an oversized payload. Set by the MULTISIG role,
+     * coin payouts revert until it is set.
+     */
+    uint256 public gasLimit;
+
+    /**
      * @notice Reserved storage slots for future upgrades to avoid storage collisions.
      */
-    uint256[50] private __gap;
+    uint256[47] private __gap;
 
     /**
      * @notice Modifier to validate that an address is not the zero address.
@@ -110,6 +139,22 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
      */
     modifier nonZeroUint256(uint256 num) {
         require(num > 0, "Bridge: Cannot be zero");
+        _;
+    }
+
+    /**
+     * @notice Modifier blocking a function while the deposit side is frozen.
+     */
+    modifier whenDepositsNotPaused() {
+        require(!depositsPaused, "Bridge: Deposits are paused");
+        _;
+    }
+
+    /**
+     * @notice Modifier blocking a function while the withdrawal side is frozen.
+     */
+    modifier whenWithdrawalsNotPaused() {
+        require(!withdrawalsPaused, "Bridge: Withdrawals are paused");
         _;
     }
 
@@ -176,6 +221,7 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
         external
         payable
         nonReentrant
+        whenDepositsNotPaused
         nonZeroBytes32(bridgeTokensParams.bridgeParams.toAddress)
         nonZeroUint256(bridgeTokensParams.bridgeParams.amount)
     {
@@ -254,10 +300,15 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
         external
         nonReentrant
         onlyRole(RELAYER_ROLE)
+        whenWithdrawalsNotPaused
+        nonZeroBytes32(receiveTokensParams.externalId)
         nonZeroBytes32(receiveTokensParams.fromAddress)
         nonZeroBytes32(receiveTokensParams.toAddress)
         nonZeroUint256(receiveTokensParams.amount)
     {
+        require(!usedExternalIds[receiveTokensParams.externalId], "Bridge: ExternalId already used");
+        usedExternalIds[receiveTokensParams.externalId] = true;
+
         address relayer = _msgSender();
         IMapper.MapInfo memory _mapInfo = _getMapInfo({ mapId: receiveTokensParams.mapId });
 
@@ -278,8 +329,11 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
                 "Bridge: Contract coins balance must be greater or equal amount"
             );
 
+            require(gasLimit > 0, "Bridge: Gas limit must be set");
+
             (bool success, ) = payable(address(uint160(uint256(receiveTokensParams.toAddress)))).call{
-                value: receiveTokensParams.amount
+                value: receiveTokensParams.amount,
+                gas: gasLimit
             }("");
 
             require(success, "Bridge: Failed to send coins");
@@ -483,6 +537,37 @@ contract Bridge is Initializable, UUPSUpgradeable, AccessControlUpgradeable, Ree
         dailyLimits[token][relayer] = limit;
 
         emit DailyLimitSet({ token: token, relayer: relayer, newLimit: limit, oldLimit: oldLimit });
+    }
+
+    /**
+     * @notice See {IBridge-setDepositsPaused}.
+     * @param paused True to block deposits, false to allow them.
+     */
+    function setDepositsPaused(bool paused) external onlyRole(PAUSER_ROLE) {
+        depositsPaused = paused;
+
+        emit DepositsPausedSet({ account: _msgSender(), paused: paused });
+    }
+
+    /**
+     * @notice See {IBridge-setWithdrawalsPaused}.
+     * @param paused True to block withdrawals, false to allow them.
+     */
+    function setWithdrawalsPaused(bool paused) external onlyRole(PAUSER_ROLE) {
+        withdrawalsPaused = paused;
+
+        emit WithdrawalsPausedSet({ account: _msgSender(), paused: paused });
+    }
+
+    /**
+     * @notice See {IBridge-setGasLimit}.
+     * @param newGasLimit The gas forwarded with the native coin payout in `receiveTokens`.
+     */
+    function setGasLimit(uint256 newGasLimit) external onlyRole(MULTISIG_ROLE) nonZeroUint256(newGasLimit) {
+        uint256 oldGasLimit = gasLimit;
+        gasLimit = newGasLimit;
+
+        emit GasLimitSet({ account: _msgSender(), newGasLimit: newGasLimit, oldGasLimit: oldGasLimit });
     }
 
     /**

@@ -143,6 +143,46 @@ Emitted when a daily limit is set or updated.
 | newLimit | uint256 | The new daily limit. |
 | oldLimit | uint256 | The previous daily limit. |
 
+#### DepositsPausedSet
+
+```solidity
+event DepositsPausedSet(address account, bool paused)
+```
+
+Emitted when the deposit side of the bridge is paused or resumed.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| account | address | The address that made the change. |
+| paused | bool | True if deposits are now blocked. |
+
+#### WithdrawalsPausedSet
+
+```solidity
+event WithdrawalsPausedSet(address account, bool paused)
+```
+
+Emitted when the withdrawal side of the bridge is paused or resumed.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| account | address | The address that made the change. |
+| paused | bool | True if withdrawals are now blocked. |
+
+#### GasLimitSet
+
+```solidity
+event GasLimitSet(address account, uint256 newGasLimit, uint256 oldGasLimit)
+```
+
+Emitted when the MULTISIG address sets the gas forwarded with native coin payouts in &#x60;receiveTokens&#x60;.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| account | address | The address that set the gas limit. |
+| newGasLimit | uint256 | The new gas limit. |
+| oldGasLimit | uint256 | The previous gas limit. |
+
 ## Structs
 #### InitParams
 
@@ -319,6 +359,7 @@ function receiveTokens(struct IBridge.ReceiveTokensParams receiveTokensParams) e
 
 Receives tokens from the bridge contract.
 This function unlocks or mints tokens depending on the withdrawal mechanism.
+Each &#x60;externalId&#x60; can be used only once, a repeated call with the same &#x60;externalId&#x60; reverts.
 Only the address with RELAYER role can call this function.
 
 | Name | Type | Description |
@@ -382,4 +423,53 @@ Only the address with MULTISIG role can call this function.
 | tokenAddress | bytes32 | The token address (bytes32). Use bytes32(0) for native coin. |
 | relayer | address | The relayer address. |
 | limit | uint256 | The daily limit amount. |
+
+#### setDepositsPaused
+
+```solidity
+function setDepositsPaused(bool paused) external
+```
+**Selector**: `0x1c481e2d`
+
+Pauses or resumes the deposit side of the bridge.
+While paused, &#x60;bridgeTokens&#x60; reverts. Withdrawals are unaffected, so a deposit already
+emitted on the counterpart chain can still be paid out.
+Only the address with PAUSER role can call this function.
+Emits a {DepositsPausedSet} event on success.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| paused | bool | True to block deposits, false to allow them. |
+
+#### setWithdrawalsPaused
+
+```solidity
+function setWithdrawalsPaused(bool paused) external
+```
+**Selector**: `0xb6737162`
+
+Pauses or resumes the withdrawal side of the bridge.
+While paused, &#x60;receiveTokens&#x60; reverts.
+Only the address with PAUSER role can call this function.
+Emits a {WithdrawalsPausedSet} event on success.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| paused | bool | True to block withdrawals, false to allow them. |
+
+#### setGasLimit
+
+```solidity
+function setGasLimit(uint256 newGasLimit) external
+```
+**Selector**: `0xee7d72b4`
+
+Sets the gas forwarded with the native coin payout to the recipient in &#x60;receiveTokens&#x60;.
+Coin payouts revert until it is set. &#x60;withdrawGasAccumulated&#x60; and &#x60;withdrawCoinLiquidity&#x60; are not capped.
+Only the address with MULTISIG role can call this function.
+Emits a {GasLimitSet} event on success.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| newGasLimit | uint256 | The new gas limit, must be greater than zero. |
 

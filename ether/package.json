@@ -27,13 +27,13 @@
     "deploy-Bridge:whitechainTestnet": "CONTRACT=Bridge npx hardhat run --network whitechainTestnet ./ignition/deploy.ts",
     "deploy-Bridge:whitechainDevnet": "CONTRACT=Bridge npx hardhat run --network whitechainDevnet ./ignition/deploy.ts",
 
-    "verify-Mapper:mainnet": "CONTRACT=Mapper npx hardhat run --network sepolia ./ignition/verify.ts",
+    "verify-Mapper:mainnet": "CONTRACT=Mapper npx hardhat run --network mainnet ./ignition/verify.ts",
     "verify-Mapper:sepolia": "CONTRACT=Mapper npx hardhat run --network sepolia ./ignition/verify.ts",
     "verify-Mapper:whitechain": "CONTRACT=Mapper npx hardhat run --network whitechain ./ignition/verify.ts",
     "verify-Mapper:whitechainTestnet": "CONTRACT=Mapper npx hardhat run --network whitechainTestnet ./ignition/verify.ts",
     "verify-Mapper:whitechainDevnet": "CONTRACT=Mapper npx hardhat run --network whitechainDevnet ./ignition/verify.ts",
 
-    "verify-Bridge:mainnet": "CONTRACT=Bridge npx hardhat run --network sepolia ./ignition/verify.ts",
+    "verify-Bridge:mainnet": "CONTRACT=Bridge npx hardhat run --network mainnet ./ignition/verify.ts",
     "verify-Bridge:sepolia": "CONTRACT=Bridge npx hardhat run --network sepolia ./ignition/verify.ts",
     "verify-Bridge:whitechain": "CONTRACT=Bridge npx hardhat run --network whitechain ./ignition/verify.ts",
     "verify-Bridge:whitechainTestnet": "CONTRACT=Bridge npx hardhat run --network whitechainTestnet ./ignition/verify.ts",

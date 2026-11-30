@@ -108,6 +108,13 @@ const NileMapperRoutes = [
   }
 ];
 
+/*
+ * @notice Energy forwarded with the TRX payout in `receiveTokens` (`Bridge.gasLimit`).
+ * On TVM the `.call` gas argument is an energy cap.
+ */
+const MainnetBridgeGasLimit = () => GlobalConfig.GAS_LIMIT_50_000;
+const NileBridgeGasLimit = () => GlobalConfig.GAS_LIMIT_50_000;
+
 const MainnetBridgeLimits = (relayerAddress) => [
   {
     token: ZERO_HASH, // Mainnet TRX
@@ -144,6 +151,8 @@ module.exports = {
   NETWORK_NILE,
   MainnetMapperRoutes,
   NileMapperRoutes,
+  MainnetBridgeGasLimit,
+  NileBridgeGasLimit,
   MainnetBridgeLimits,
   NileBridgeLimits
 };

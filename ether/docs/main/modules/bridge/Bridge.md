@@ -42,6 +42,22 @@ Modifier to ensure a provided number is greater than zero.
 | ---- | ---- | ----------- |
 | num | uint256 | The number to check. |
 
+#### whenDepositsNotPaused
+
+```solidity
+modifier whenDepositsNotPaused()
+```
+
+Modifier blocking a function while the deposit side is frozen.
+
+#### whenWithdrawalsNotPaused
+
+```solidity
+modifier whenWithdrawalsNotPaused()
+```
+
+Modifier blocking a function while the withdrawal side is frozen.
+
 ## Public variables
 #### EMERGENCY_ROLE
 ```solidity
@@ -69,6 +85,15 @@ bytes32 constant RELAYER_ROLE = 0xe2b7fb3b832174769106daebcfd6d1970523240dda1128
 
 Role for the relayer address.
 This role is responsible for receiving tokens from the origin chain.
+
+#### PAUSER_ROLE
+```solidity
+bytes32 constant PAUSER_ROLE = 0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a
+```
+**Selector**: `0xe63ab1e9`
+
+Role for the pauser address.
+This role is responsible only for freezing and unfreezing the deposit and withdrawal sides of the bridge.
 
 #### gasAccumulated
 ```solidity
@@ -117,6 +142,41 @@ mapping(bytes32 &#x3D;&gt; mapping(address &#x3D;&gt; struct IBridge.DailyVolume
 Tracks received volume per token, per relayer.
 Reuses the same storage slot by overwriting previous day&#x27;s data when a new day starts.
 Mapping: tokenAddress &#x3D;&gt; relayerAddress &#x3D;&gt; DailyVolumeTracker
+
+#### usedExternalIds
+```solidity
+mapping(bytes32 &#x3D;&gt; bool) usedExternalIds
+```
+**Selector**: `0x8329014a`
+
+Tracks which external identifiers have already been paid out to prevent replay attacks.
+
+#### depositsPaused
+```solidity
+bool depositsPaused
+```
+**Selector**: `0x60da3e83`
+
+True while the deposit side is frozen. Set by the PAUSER role.
+
+#### withdrawalsPaused
+```solidity
+bool withdrawalsPaused
+```
+**Selector**: `0xe9f2838e`
+
+True while the withdrawal side is frozen. Set by the PAUSER role.
+
+#### gasLimit
+```solidity
+uint256 gasLimit
+```
+**Selector**: `0xf68016b7`
+
+Gas forwarded with the native coin payout to the recipient in &#x60;receiveTokens&#x60;.
+Caps what a recipient contract can spend in its &#x60;receive&#x60; or &#x60;fallback&#x60;, so a recipient cannot
+consume the whole relayer transaction gas or return an oversized payload. Set by the MULTISIG role,
+coin payouts revert until it is set.
 
 ## Functions
 #### constructor
@@ -269,4 +329,43 @@ Emits a {DailyLimitSet} event on success.
 | token | bytes32 | The token address (bytes32). Use bytes32(0) for native coin. |
 | relayer | address | The relayer address. |
 | limit | uint256 | The daily limit amount. |
+
+#### setDepositsPaused
+
+```solidity
+function setDepositsPaused(bool paused) external
+```
+**Selector**: `0x1c481e2d`
+
+See {IBridge-setDepositsPaused}.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| paused | bool | True to block deposits, false to allow them. |
+
+#### setWithdrawalsPaused
+
+```solidity
+function setWithdrawalsPaused(bool paused) external
+```
+**Selector**: `0xb6737162`
+
+See {IBridge-setWithdrawalsPaused}.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| paused | bool | True to block withdrawals, false to allow them. |
+
+#### setGasLimit
+
+```solidity
+function setGasLimit(uint256 newGasLimit) external
+```
+**Selector**: `0xee7d72b4`
+
+See {IBridge-setGasLimit}.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| newGasLimit | uint256 | The gas forwarded with the native coin payout in `receiveTokens`. |
 

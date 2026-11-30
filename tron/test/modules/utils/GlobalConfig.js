@@ -33,6 +33,8 @@ const WBT_TOKEN_500 = ethers.parseUnits("500", 8); //500 WBT TOKEN
 const WBT_TOKEN_1000 = ethers.parseUnits("1000", 8); //1000 WBT TOKEN
 const WBT_TOKEN_10_000 = ethers.parseUnits("10000", 8); //10000 WBT TOKEN
 
+const GAS_LIMIT_50_000 = 50000n; //Energy forwarded with coin payouts in receiveTokens
+
 const WHITECHAIN_USDC_ADDRESS = "0xF97B9Bf62916f1EB42Dd906a7254603e7b9FC4a7";
 const WHITECHAIN_WWBT_ADDRESS = "0xb044a2a1e3C3deb17e3602bF088811d9bDc762EA";
 
@@ -74,6 +76,7 @@ module.exports = {
     WBT_TOKEN_500,
     WBT_TOKEN_1000,
     WBT_TOKEN_10_000,
+    GAS_LIMIT_50_000,
     WHITECHAIN_USDC_ADDRESS,
     WHITECHAIN_WWBT_ADDRESS,
     WHITECHAIN_TESTNET_USDC_ADDRESS,

@@ -21,6 +21,7 @@ module.exports = async function (deployer, network, accounts) {
 
     let BridgeContract;
     let bridgeLimits;
+    let bridgeGasLimit;
 
     let bridgeAddress = process.env[`${network.toUpperCase()}_BRIDGE_ADDRESS`] || "";
     if (!bridgeAddress || bridgeAddress.trim() === "") {
@@ -37,11 +38,15 @@ module.exports = async function (deployer, network, accounts) {
 
     if (network == Config.NETWORK_MAINNET) {
         bridgeLimits = Config.MainnetBridgeLimits(relayerAddress);
+        bridgeGasLimit = Config.MainnetBridgeGasLimit();
     } else if (network == Config.NETWORK_NILE) {
         bridgeLimits = Config.NileBridgeLimits(relayerAddress);
+        bridgeGasLimit = Config.NileBridgeGasLimit();
     } else {
         throw new Error(`Error: Network not supported: ${network}`);
     }
+
+    await setGasLimit(bridgeGasLimit, BridgeContract);
 
     if (bridgeLimits.length == 0) {
         throw new Error(`Error: bridgeLimits is empty`);
@@ -50,6 +55,34 @@ module.exports = async function (deployer, network, accounts) {
     let registerDailyLimitParams = formatParams(bridgeLimits);
 
     await registerDailyLimit(registerDailyLimitParams, BridgeContract);
+
+    async function setGasLimit(gasLimit, Contract) {
+        if (gasLimit <= 0n) {
+            throw new Error(`Error: gasLimit must be greater than zero`);
+        }
+
+        console.log("🔍 BridgeContract loaded:", Contract.address);
+
+        const currentGasLimit = BigInt((await Contract.gasLimit()).toString());
+        if (currentGasLimit == gasLimit) {
+            console.log(`⏭️ gasLimit is already ${gasLimit}, skipping`);
+            return;
+        }
+
+        const txid = await Contract.setGasLimit(gasLimit.toString());
+        if (!txid) throw new Error('No txid in response');
+        console.log(`🚀 Sent tx hash: ${txid}`);
+
+        const receipt = await waitTx(txid, tronWeb);
+
+        if (receipt?.receipt.result !== 'SUCCESS') {
+            const msg = receipt?.resMessage ? Buffer.from(receipt.resMessage, 'hex').toString() : '';
+            throw new Error(`Error: Transaction failed (result=${receipt?.receipt.result || 'UNKNOWN'}) ${ msg ? `: ${msg}` : '' }`);
+        }
+
+        console.log(`✅ gasLimit changed: ${currentGasLimit} -> ${gasLimit}`);
+        await getMultisigBalance(tronWeb, accounts);
+    }
 
     async function registerDailyLimit(bridgeLimits, Contract) {
         const results = [];

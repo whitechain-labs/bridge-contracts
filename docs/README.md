@@ -67,6 +67,8 @@ bridge-contracts/
 - **Reentrancy Protection**: Uses OpenZeppelin's ReentrancyGuard
 - **Signature Validation**: ECDSA signature verification for all bridge operations
 - **Replay Attack Prevention**: Tracks used message hashes
+- **Deposit and Withdrawal Freezes**: A dedicated `PAUSER_ROLE` freezes and unfreezes `bridgeTokens` (`setDepositsPaused`) and `receiveTokens` (`setWithdrawalsPaused`) independently, with the same interface as USDTBridge
+- **Capped Coin Payouts**: The native coin payout in `receiveTokens` forwards at most `gasLimit` gas (energy on Tron), set by the `MULTISIG_ROLE` through `setGasLimit`; coin payouts revert until it is set.
 
 ### Token Management
 - **Cross-chain Token Mapping**: Supports token mappings between different chains
@@ -226,6 +228,19 @@ npm run scripts-Mapper-setup:whitechain
 cd tron
 npm run scripts-Mapper-setup:mainnet
 npm run scripts-Mapper-setup:nile
+```
+
+#### Bridge Setup
+Sets the Bridge `gasLimit` (skipped when already equal) and the relayer daily limits. Must run with the `MULTISIG_ROLE` key. On an existing proxy, run it right after the upgrade that introduces `gasLimit`, or call `setGasLimit` through `upgradeToAndCall`.
+```bash
+cd ether
+npm run scripts-Bridge-setup:mainnet
+npm run scripts-Bridge-setup:sepolia
+npm run scripts-Bridge-setup:whitechain
+
+cd tron
+npm run scripts-Bridge-setup:mainnet
+npm run scripts-Bridge-setup:nile
 ```
 
 ## Documentation

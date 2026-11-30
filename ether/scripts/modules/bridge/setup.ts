@@ -10,6 +10,7 @@ import console from "node:console";
 let multisig: any;
 let BridgeContract: any;
 let bridgeLimits: DailyLimitParams[];
+let bridgeGasLimit: bigint;
 
 async function main() {
   let bridgeAddress = process.env[`${hre.network.name.toUpperCase()}_BRIDGE_ADDRESS`] || "";
@@ -22,17 +23,24 @@ async function main() {
 
   if (hre.network.name == Config.NETWORK_MAINNET) {
     bridgeLimits = UtilsConfig.MainnetBridgeLimits();
+    bridgeGasLimit = UtilsConfig.MainnetBridgeGasLimit();
   } else if (hre.network.name == Config.NETWORK_SEPOLIA) {
     bridgeLimits = UtilsConfig.SepoliaBridgeLimits();
+    bridgeGasLimit = UtilsConfig.SepoliaBridgeGasLimit();
   } else if (hre.network.name == Config.NETWORK_WHITECHAIN) {
     bridgeLimits = UtilsConfig.WhitechainBridgeLimits();
+    bridgeGasLimit = UtilsConfig.WhitechainBridgeGasLimit();
   } else if (hre.network.name == Config.NETWORK_WHITECHAINTESTNET) {
     bridgeLimits = UtilsConfig.WhitechainTestnetBridgeLimits();
+    bridgeGasLimit = UtilsConfig.WhitechainTestnetBridgeGasLimit();
   } else if (hre.network.name == Config.NETWORK_WHITECHAINDEVNET) {
     bridgeLimits = UtilsConfig.WhitechainDevnetBridgeLimits();
+    bridgeGasLimit = UtilsConfig.WhitechainDevnetBridgeGasLimit();
   } else {
     throw new Error(`Network not supported: ${hre.network.name}`);
   }
+
+  await setGasLimit(bridgeGasLimit, BridgeContract);
 
   if (bridgeLimits.length == 0) {
     throw new Error(`Error: bridgeLimits is empty`);
@@ -42,6 +50,27 @@ async function main() {
 
   let endBalance = await getMultisigBalance(false);
   console.log(`Account: ${multisig.address} - GasFee: ${hre.ethers.formatEther(startBalance - endBalance)} ${_getTicker(hre.network.name)}`);
+}
+
+async function setGasLimit(gasLimit: bigint, Contract: any) {
+  if (gasLimit <= 0n) {
+    throw new Error(`Error: gasLimit must be greater than zero`);
+  }
+
+  console.log("🔍 BridgeContract loaded:", await Contract?.getAddress());
+
+  const currentGasLimit: bigint = await Contract.gasLimit();
+  if (currentGasLimit == gasLimit) {
+    console.log(`⏭️ gasLimit is already ${gasLimit}, skipping`);
+    return;
+  }
+
+  const tx = await Contract.setGasLimit(gasLimit);
+  console.log(`🚀 Sent tx hash: ${tx.hash}`);
+  await tx.wait();
+
+  console.log(`✅ gasLimit changed: ${currentGasLimit} -> ${await Contract.gasLimit()}`);
+  await getMultisigBalance();
 }
 
 async function registerDailyLimit(bridgeLimits: DailyLimitParams[], Contract: any) {

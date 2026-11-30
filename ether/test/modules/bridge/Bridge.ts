@@ -1,7 +1,7 @@
 import hre from "hardhat";
 import chai, {expect} from "chai";
 import chaiAsPromised from "chai-as-promised";
-import {ZeroAddress} from "ethers";
+import {Interface, ZeroAddress} from "ethers";
 import * as coreDeployment from "../../../ignition/core/deployment";
 import * as GlobalConfig from "../../utils/GlobalConfig";
 import {SignerWithAddress} from "@nomicfoundation/hardhat-ethers/signers";
@@ -36,10 +36,12 @@ describe("Bridge", function () {
   let user1: SignerWithAddress;
   let user2: SignerWithAddress;
   let user3: SignerWithAddress;
+  let pauserAddress: SignerWithAddress;
 
   const EMERGENCY_ROLE = hre.ethers.keccak256(hre.ethers.toUtf8Bytes("EMERGENCY_ROLE"));
   const MULTISIG_ROLE = hre.ethers.keccak256(hre.ethers.toUtf8Bytes("MULTISIG_ROLE"));
   const RELAYER_ROLE = hre.ethers.keccak256(hre.ethers.toUtf8Bytes("RELAYER_ROLE"));
+  const PAUSER_ROLE = hre.ethers.keccak256(hre.ethers.toUtf8Bytes("PAUSER_ROLE"));
 
   enum typesMix {
     None_None,
@@ -78,6 +80,7 @@ describe("Bridge", function () {
     user1 = accounts[4];
     user2 = accounts[5];
     user3 = accounts[6];
+    pauserAddress = accounts[7];
 
     Token0 = await deployExampleToken();
     Token1 = await deployExampleToken();
@@ -121,7 +124,35 @@ describe("Bridge", function () {
 
     BridgeContract = contract2 as unknown as Bridge;
     BridgeFactory = contractFactory2;
+
+    await BridgeContract.connect(multisigAddress).setGasLimit(GlobalConfig.GAS_LIMIT_50_000);
   });
+
+  /**
+   * Deploys a fresh Bridge proxy on the same Mapper without setting the gas limit
+   * and makes it the contract under test.
+   */
+  async function deployBridgeWithoutGasLimit() {
+    const {contract} = await coreDeployment.deployUUPSProxy(
+        IS_LOCALHOST,
+        GlobalConfig.BRIDGE_CONTRACT_NAME,
+        deployer,
+        'initialize',
+        bridgeInitParams
+    );
+
+    BridgeContract = contract as unknown as Bridge;
+    expect(await BridgeContract.gasLimit()).to.be.equal(0n);
+  }
+
+  async function deployGasConsumingReceiver(gasToBurn: bigint) {
+    return await coreDeployment.deployContract(
+        IS_LOCALHOST,
+        GlobalConfig.TEST_UTILS_ROUTE + "stub/GasConsumingReceiver.sol:GasConsumingReceiver",
+        deployer,
+        [gasToBurn]
+    );
+  }
 
   async function setMapInfo(tokensPositionId: number, useTransfer: boolean, isAllowed: boolean, isCoin: boolean): Promise<IMapper.MapInfo> {
     const ZeroAddress = {
@@ -339,6 +370,69 @@ describe("Bridge", function () {
       ).to.be.equal(0);
     });
 
+    it("Should keep usedExternalIds after upgrade", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      await BridgeContract.connect(relayerAddress).receiveTokens([
+        externalId,
+        typesMix.None_Unlock,
+        1000n,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ]);
+
+      const BridgeTest =
+          await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
+      const contract = await hre.upgrades.upgradeProxy(
+          BridgeContract.target,
+          BridgeTest.connect(multisigAddress)
+      );
+      let UpgradedBridge = contract as unknown as BridgeTest;
+
+      expect(await UpgradedBridge.usedExternalIds(externalId)).to.be.equal(true);
+      expect(await UpgradedBridge.test()).to.be.equal(0);
+    });
+
+    it("Should keep freeze flags and PAUSER_ROLE after upgrade", async function () {
+      await BridgeContract.connect(multisigAddress).grantRole(PAUSER_ROLE, pauserAddress.address);
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+      await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true);
+
+      const BridgeTest =
+          await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
+      const contract = await hre.upgrades.upgradeProxy(
+          BridgeContract.target,
+          BridgeTest.connect(multisigAddress)
+      );
+      let UpgradedBridge = contract as unknown as BridgeTest;
+
+      expect(await UpgradedBridge.depositsPaused()).to.be.equal(true);
+      expect(await UpgradedBridge.withdrawalsPaused()).to.be.equal(true);
+      expect(await UpgradedBridge.hasRole(PAUSER_ROLE, pauserAddress.address)).to.be.equal(true);
+      expect(await UpgradedBridge.test()).to.be.equal(0);
+    });
+
+    it("Should keep gasLimit after upgrade", async function () {
+      const newGasLimit = 70_000n;
+      await BridgeContract.connect(multisigAddress).setGasLimit(newGasLimit);
+
+      const BridgeTest =
+          await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
+      const contract = await hre.upgrades.upgradeProxy(
+          BridgeContract.target,
+          BridgeTest.connect(multisigAddress)
+      );
+      let UpgradedBridge = contract as unknown as BridgeTest;
+
+      expect(await UpgradedBridge.gasLimit()).to.be.equal(newGasLimit);
+      expect(await UpgradedBridge.test()).to.be.equal(0);
+    });
+
     it("Unable to _authorizeUpgrade without MULTISIG role", async function () {
       const BridgeTest =
           await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
@@ -358,6 +452,15 @@ describe("Bridge", function () {
       await expect(
           BridgeContract.initialize(bridgeInitParams),
       ).to.be.revertedWith("Initializable: contract is already initialized");
+    });
+
+    it("Should initialize unfrozen and without PAUSER_ROLE holders", async function () {
+      expect(await BridgeContract.depositsPaused()).to.be.equal(false);
+      expect(await BridgeContract.withdrawalsPaused()).to.be.equal(false);
+
+      for (const account of [deployer, emergencyAddress, multisigAddress, relayerAddress]) {
+        expect(await BridgeContract.hasRole(PAUSER_ROLE, account.address)).to.be.equal(false);
+      }
     });
 
     it("Should fail to initialize with zero mapperAddress", async function () {
@@ -1282,6 +1385,23 @@ describe("Bridge", function () {
       ).to.be.revertedWith("Bridge: Cannot be zero");
     });
 
+    it("Should fail receiveTokens with zero externalId", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.ZeroHash;
+      let amount = 1000n;
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            externalId,
+            typesMix.None_Unlock,
+            amount,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.be.revertedWith("Bridge: Bytes must be not equal zero");
+    });
+
     it("Should fail receiveTokens with isAllowed == false", async function () {
       await registerMappings(false);
       await chargeTokensBridgeContract();
@@ -1418,7 +1538,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1438,7 +1557,7 @@ describe("Bridge", function () {
           );
 
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         limit - 100n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1450,7 +1569,7 @@ describe("Bridge", function () {
       ).to.not.be.reverted;
 
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         100n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1462,7 +1581,7 @@ describe("Bridge", function () {
       ).to.not.be.reverted;
 
       const exceedingReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId3"),
         mapId,
         1n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1479,7 +1598,6 @@ describe("Bridge", function () {
       await chargeTokensBridgeContract();
       await chargeCoinsBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const limit = 1000n;
       const coinKey = hre.ethers.ZeroHash;
 
@@ -1499,7 +1617,7 @@ describe("Bridge", function () {
 
       const bridgeParams = await setBridgeParams(typesMix.None_Unlock, undefined, undefined, true);
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         bridgeParams.bridgeParams.mapId,
         limit - 100n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1511,7 +1629,7 @@ describe("Bridge", function () {
       ).to.not.be.reverted;
 
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         bridgeParams.bridgeParams.mapId,
         100n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1523,7 +1641,7 @@ describe("Bridge", function () {
       ).to.not.be.reverted;
 
       const exceedingReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId3"),
         bridgeParams.bridgeParams.mapId,
         1n,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1539,7 +1657,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1557,7 +1674,7 @@ describe("Bridge", function () {
       // Make first transaction - this sets dayStartTimestamp
       const firstAmount = 600n;
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         firstAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1576,7 +1693,7 @@ describe("Bridge", function () {
       // Make second transaction - volume should accumulate
       const secondAmount = 300n;
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         secondAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1591,7 +1708,7 @@ describe("Bridge", function () {
       // and we're trying to add 101 more, which would exceed 1000
       const exceedingAmount = 101n;
       const exceedingReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId3"),
         mapId,
         exceedingAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1605,7 +1722,7 @@ describe("Bridge", function () {
       // But we should be able to add exactly the remaining amount (100)
       const remainingAmount = 100n;
       const remainingReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId4"),
         mapId,
         remainingAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1621,7 +1738,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1639,7 +1755,7 @@ describe("Bridge", function () {
       // Make first transaction - this sets dayStartTimestamp
       const firstAmount = 600n;
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         firstAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1659,7 +1775,7 @@ describe("Bridge", function () {
       // Make a transaction - volume should have reset, so we can use the full limit (1000)
       const secondAmount = 1000n; // Full limit should be allowed since volume was reset
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         secondAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1675,7 +1791,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1692,7 +1807,7 @@ describe("Bridge", function () {
       // will be true (assuming currentTime > 86400), so it resets and sets dayStartTimestamp
       const firstAmount = 100n;
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         firstAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1718,7 +1833,7 @@ describe("Bridge", function () {
       // so volume accumulates: 100 + 200 = 300
       const secondAmount = 200n;
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         secondAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1733,7 +1848,7 @@ describe("Bridge", function () {
       // Make another transaction to verify volume is still accumulating
       const thirdAmount = 300n;
       const thirdReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId3"),
         mapId,
         thirdAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1748,7 +1863,7 @@ describe("Bridge", function () {
       // Try to add 401 more, which would exceed limit (600 + 401 = 1001 > 1000)
       const exceedingAmount = 401n;
       const exceedingReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId4"),
         mapId,
         exceedingAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1785,7 +1900,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1794,7 +1908,7 @@ describe("Bridge", function () {
       // Make first transaction
       const firstAmount = 500n;
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         firstAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1814,7 +1928,7 @@ describe("Bridge", function () {
       // Make second transaction - volume should reset, allowing full limit
       const secondAmount = 1000n; // Full limit should be allowed
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         secondAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1830,7 +1944,6 @@ describe("Bridge", function () {
       await registerMappings();
       await chargeTokensBridgeContract();
 
-      const externalId = hre.ethers.encodeBytes32String("externalId");
       const mapId = typesMix.None_Unlock;
       const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(mapId);
       const limit = 1000n;
@@ -1839,7 +1952,7 @@ describe("Bridge", function () {
       // First transaction: 300
       const firstAmount = 300n;
       const firstReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId1"),
         mapId,
         firstAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1853,7 +1966,7 @@ describe("Bridge", function () {
       // Second transaction: 400 (total: 700)
       const secondAmount = 400n;
       const secondReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId2"),
         mapId,
         secondAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1867,7 +1980,7 @@ describe("Bridge", function () {
       // Third transaction: 300 (total: 1000, exactly at limit)
       const thirdAmount = 300n;
       const thirdReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId3"),
         mapId,
         thirdAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1881,7 +1994,7 @@ describe("Bridge", function () {
       // Fourth transaction: 1 (total: 1001, exceeds limit)
       const fourthAmount = 1n;
       const fourthReceiveParams = [
-        externalId,
+        hre.ethers.encodeBytes32String("externalId4"),
         mapId,
         fourthAmount,
         hre.ethers.zeroPadValue(user1.address, 32),
@@ -1891,6 +2004,184 @@ describe("Bridge", function () {
       await expect(
           BridgeContract.connect(relayerAddress).receiveTokens(fourthReceiveParams)
       ).to.be.revertedWith("Bridge: Daily limit exceeded");
+    });
+
+    it("Should fail receiveTokens Tokens when externalId is already used", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(false);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            externalId,
+            typesMix.None_Unlock,
+            amount,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.not.be.reverted;
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(true);
+
+      // The same externalId is rejected even with a different amount and recipient
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            externalId,
+            typesMix.None_Unlock,
+            amount * 2n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user3.address, 32)
+          ])
+      ).to.be.revertedWith("Bridge: ExternalId already used");
+    });
+
+    it("Should fail receiveTokens Tokens Mint when externalId is already used", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+      const bridgeParams = await setBridgeParams(typesMix.None_Mint);
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(bridgeParams.bridgeParams.mapId);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      const receiveTokensParams = [
+        externalId,
+        bridgeParams.bridgeParams.mapId,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ];
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.not.be.reverted;
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.be.revertedWith("Bridge: ExternalId already used");
+    });
+
+    it("Should fail receiveTokens Coins when externalId is already used", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      await chargeCoinsBridgeContract();
+
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+      const bridgeParams = await setBridgeParams(typesMix.None_Unlock, undefined, undefined, true);
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(bridgeParams.bridgeParams.mapId);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      const receiveTokensParams = [
+        externalId,
+        bridgeParams.bridgeParams.mapId,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ];
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.not.be.reverted;
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.be.revertedWith("Bridge: ExternalId already used");
+    });
+
+    it("Should fail receiveTokens when externalId is already used by another relayer", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+
+      await BridgeContract.connect(multisigAddress).grantRole(RELAYER_ROLE, user3.address);
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+      await setDailyLimitForReceiveTokens(mapInfo, undefined, user3.address);
+
+      const receiveTokensParams = [
+        externalId,
+        typesMix.None_Unlock,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ];
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.not.be.reverted;
+
+      await expect(
+          BridgeContract.connect(user3).receiveTokens(receiveTokensParams)
+      ).to.be.revertedWith("Bridge: ExternalId already used");
+    });
+
+    it("Should be able to receiveTokens with different externalIds", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let firstExternalId = hre.ethers.encodeBytes32String("externalId1");
+      let secondExternalId = hre.ethers.encodeBytes32String("externalId2");
+      let amount = 1000n;
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      for (const externalId of [firstExternalId, secondExternalId]) {
+        await expect(
+            BridgeContract.connect(relayerAddress).receiveTokens([
+              externalId,
+              typesMix.None_Unlock,
+              amount,
+              hre.ethers.zeroPadValue(user1.address, 32),
+              hre.ethers.zeroPadValue(user2.address, 32)
+            ])
+        ).to.not.be.reverted;
+      }
+
+      expect(await BridgeContract.usedExternalIds(firstExternalId)).to.be.equal(true);
+      expect(await BridgeContract.usedExternalIds(secondExternalId)).to.be.equal(true);
+    });
+
+    it("Should not mark externalId as used when receiveTokens reverts", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo, amount - 1n);
+
+      const receiveTokensParams = [
+        externalId,
+        typesMix.None_Unlock,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ];
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.be.revertedWith("Bridge: Daily limit exceeded");
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(false);
+
+      await setDailyLimitForReceiveTokens(mapInfo, amount);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.not.be.reverted;
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(true);
     });
 
   });
@@ -3042,5 +3333,651 @@ describe("Bridge", function () {
     });
 
   });
+
+  async function grantPauserRole() {
+    await BridgeContract.connect(multisigAddress).grantRole(PAUSER_ROLE, pauserAddress.address);
+  }
+
+  async function freezeBothSides() {
+    await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+    await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true);
+  }
+
+  describe("PAUSER_ROLE management", async function () {
+
+    it("Should allow MULTISIG to grant and revoke PAUSER_ROLE", async function () {
+      await expect(
+          BridgeContract.connect(multisigAddress).grantRole(PAUSER_ROLE, pauserAddress.address)
+      ).to.emit(BridgeContract, "RoleGranted")
+          .withArgs(PAUSER_ROLE, pauserAddress.address, multisigAddress.address);
+
+      expect(await BridgeContract.hasRole(PAUSER_ROLE, pauserAddress.address)).to.be.true;
+
+      await expect(
+          BridgeContract.connect(multisigAddress).revokeRole(PAUSER_ROLE, pauserAddress.address)
+      ).to.emit(BridgeContract, "RoleRevoked")
+          .withArgs(PAUSER_ROLE, pauserAddress.address, multisigAddress.address);
+
+      expect(await BridgeContract.hasRole(PAUSER_ROLE, pauserAddress.address)).to.be.false;
+    });
+
+    it("Should fail grantRole PAUSER_ROLE if sender has NOT DEFAULT_ADMIN role", async function () {
+      await grantPauserRole();
+      const DEFAULT_ADMIN_ROLE = await BridgeContract.DEFAULT_ADMIN_ROLE();
+
+      await expect(
+          BridgeContract.connect(pauserAddress).grantRole(PAUSER_ROLE, user3.address)
+      ).to.be.revertedWith(`AccessControl: account ${pauserAddress.address.toLowerCase()} is missing role ${DEFAULT_ADMIN_ROLE}`);
+    });
+
+    it("Should fail every restricted function except the freezes for PAUSER", async function () {
+      await grantPauserRole();
+      const DEFAULT_ADMIN_ROLE = await BridgeContract.DEFAULT_ADMIN_ROLE();
+      const missingRole = (role: string) =>
+          `AccessControl: account ${pauserAddress.address.toLowerCase()} is missing role ${role}`;
+
+      await expect(
+          BridgeContract.connect(pauserAddress).receiveTokens([
+            hre.ethers.encodeBytes32String("externalId"),
+            typesMix.None_Unlock,
+            1000n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.be.revertedWith(missingRole(RELAYER_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).withdrawGasAccumulated()
+      ).to.be.revertedWith(missingRole(EMERGENCY_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).depositTokens(typesMix.None_Unlock, 1000n)
+      ).to.be.revertedWith(missingRole(EMERGENCY_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).depositCoins({ value: 1000n })
+      ).to.be.revertedWith(missingRole(EMERGENCY_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).withdrawTokenLiquidity({
+            tokenAddress: hre.ethers.zeroPadValue(await Token0.getAddress(), 32),
+            recipientAddress: pauserAddress.address,
+            amount: 1000n,
+            useTransfer: false,
+          })
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).withdrawCoinLiquidity({
+            recipientAddress: pauserAddress.address,
+            amount: 1000n,
+          })
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).changeMapperAddress(await MapperContract.getAddress())
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).setDailyLimit(hre.ethers.ZeroHash, relayerAddress.address, 1000n)
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).setGasLimit(100_000n)
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+
+      await expect(
+          BridgeContract.connect(pauserAddress).grantRole(RELAYER_ROLE, pauserAddress.address)
+      ).to.be.revertedWith(missingRole(DEFAULT_ADMIN_ROLE));
+
+      const BridgeTest =
+          await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
+      await expect(
+          hre.upgrades.upgradeProxy(
+              BridgeContract.target,
+              BridgeTest.connect(pauserAddress)
+          ),
+      ).to.be.revertedWith(missingRole(MULTISIG_ROLE));
+    });
+
+  });
+
+  describe("setDepositsPaused", async function () {
+
+    beforeEach(async function () {
+      await grantPauserRole();
+    });
+
+    it("Should be able to freeze and unfreeze deposits", async function () {
+      await expect(BridgeContract.connect(pauserAddress).setDepositsPaused(true))
+          .to.emit(BridgeContract, "DepositsPausedSet")
+          .withArgs(pauserAddress.address, true);
+
+      expect(await BridgeContract.depositsPaused()).to.be.equal(true);
+
+      await expect(BridgeContract.connect(pauserAddress).setDepositsPaused(false))
+          .to.emit(BridgeContract, "DepositsPausedSet")
+          .withArgs(pauserAddress.address, false);
+
+      expect(await BridgeContract.depositsPaused()).to.be.equal(false);
+    });
+
+    it("Should fail setDepositsPaused if sender has NOT PAUSER role", async function () {
+      for (const account of [multisigAddress, emergencyAddress, relayerAddress, user1]) {
+        await expect(
+            BridgeContract.connect(account).setDepositsPaused(true)
+        ).to.be.revertedWith(`AccessControl: account ${account.address.toLowerCase()} is missing role ${PAUSER_ROLE}`);
+      }
+    });
+
+    it("Should fail bridgeTokens for Token when deposits are frozen", async function () {
+      await registerMappings();
+      const bridgeParams = await setBridgeParams();
+      const ECDSA = await ECDSAFixture(undefined, bridgeParams);
+
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+
+      await expect(
+          BridgeContract.bridgeTokens([
+            bridgeParams.bridgeParams,
+            ECDSA
+          ], {
+            value: bridgeParams.gasAmount
+          })
+      ).to.be.revertedWith("Bridge: Deposits are paused");
+    });
+
+    it("Should fail bridgeTokens for Coin when deposits are frozen", async function () {
+      await registerMappings();
+      const bridgeParams = await setBridgeParams(typesMix.Lock_None, undefined, undefined, true);
+      const ECDSA = await ECDSAFixture(undefined, bridgeParams);
+
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+
+      await expect(
+          BridgeContract.bridgeTokens([
+            bridgeParams.bridgeParams,
+            ECDSA
+          ], {
+            value: bridgeParams.gasAmount + bridgeParams.bridgeParams.amount
+          })
+      ).to.be.revertedWith("Bridge: Deposits are paused");
+    });
+
+    it("Should be able to receiveTokens when deposits are frozen", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            hre.ethers.encodeBytes32String("externalId"),
+            typesMix.None_Unlock,
+            1000n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.emit(BridgeContract, "Withdrawal");
+    });
+
+    it("Should be able to bridgeTokens after deposits are unfrozen", async function () {
+      await registerMappings();
+
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(true);
+      await BridgeContract.connect(pauserAddress).setDepositsPaused(false);
+
+      await bridgeTokens(await setBridgeParams());
+    });
+
+  });
+
+  describe("setWithdrawalsPaused", async function () {
+
+    beforeEach(async function () {
+      await grantPauserRole();
+    });
+
+    it("Should be able to freeze and unfreeze withdrawals", async function () {
+      await expect(BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true))
+          .to.emit(BridgeContract, "WithdrawalsPausedSet")
+          .withArgs(pauserAddress.address, true);
+
+      expect(await BridgeContract.withdrawalsPaused()).to.be.equal(true);
+
+      await expect(BridgeContract.connect(pauserAddress).setWithdrawalsPaused(false))
+          .to.emit(BridgeContract, "WithdrawalsPausedSet")
+          .withArgs(pauserAddress.address, false);
+
+      expect(await BridgeContract.withdrawalsPaused()).to.be.equal(false);
+    });
+
+    it("Should fail setWithdrawalsPaused if sender has NOT PAUSER role", async function () {
+      for (const account of [multisigAddress, emergencyAddress, relayerAddress, user1]) {
+        await expect(
+            BridgeContract.connect(account).setWithdrawalsPaused(true)
+        ).to.be.revertedWith(`AccessControl: account ${account.address.toLowerCase()} is missing role ${PAUSER_ROLE}`);
+      }
+    });
+
+    it("Should fail receiveTokens when withdrawals are frozen and keep externalId unused", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            externalId,
+            typesMix.None_Unlock,
+            1000n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.be.revertedWith("Bridge: Withdrawals are paused");
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(false);
+    });
+
+    it("Should be able to bridgeTokens when withdrawals are frozen", async function () {
+      await registerMappings();
+
+      await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true);
+
+      await bridgeTokens(await setBridgeParams());
+    });
+
+    it("Should be able to receiveTokens after withdrawals are unfrozen", async function () {
+      await registerMappings();
+      await chargeTokensBridgeContract();
+      let externalId = hre.ethers.encodeBytes32String("externalId");
+      let amount = 1000n;
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo, amount);
+
+      const receiveTokensParams = [
+        externalId,
+        typesMix.None_Unlock,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        hre.ethers.zeroPadValue(user2.address, 32)
+      ];
+
+      await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(true);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.be.revertedWith("Bridge: Withdrawals are paused");
+
+      await BridgeContract.connect(pauserAddress).setWithdrawalsPaused(false);
+
+      // The daily limit fits a single payout, so the attempt reverted by the freeze was not counted
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens(receiveTokensParams)
+      ).to.emit(BridgeContract, "Withdrawal");
+
+      expect(await BridgeContract.usedExternalIds(externalId)).to.be.equal(true);
+    });
+
+  });
+
+  describe("Administration while frozen", async function () {
+
+    beforeEach(async function () {
+      await grantPauserRole();
+    });
+
+    it("Should be able to withdraw liquidity and gas accumulated when both sides are frozen", async function () {
+      await registerMappings();
+      const tokenBridgeParams = await setBridgeParams();
+      await bridgeTokens(tokenBridgeParams);
+      const coinBridgeParams = await setBridgeParams(typesMix.Lock_None, undefined, undefined, true);
+      await bridgeTokens(coinBridgeParams);
+
+      const tokenMapInfo: IMapper.MapInfo = await MapperContract.mapInfo(tokenBridgeParams.bridgeParams.mapId);
+      const gasAccumulated = await BridgeContract.gasAccumulated();
+
+      await freezeBothSides();
+
+      await expect(
+          BridgeContract.connect(emergencyAddress).withdrawGasAccumulated()
+      ).to.emit(BridgeContract, "GasAccumulatedWithdrawn")
+          .withArgs(emergencyAddress.address, gasAccumulated);
+
+      await expect(
+          BridgeContract.connect(multisigAddress).withdrawTokenLiquidity({
+            tokenAddress: tokenMapInfo.originTokenAddress,
+            recipientAddress: user1.address,
+            amount: tokenBridgeParams.bridgeParams.amount,
+            useTransfer: false,
+          })
+      ).to.emit(BridgeContract, "LiquidityTokenWithdrawn")
+          .withArgs(
+              user1.address,
+              bytes32ToAddress(tokenMapInfo.originTokenAddress),
+              tokenBridgeParams.bridgeParams.amount,
+              false
+          );
+
+      await expect(
+          BridgeContract.connect(multisigAddress).withdrawCoinLiquidity({
+            recipientAddress: user1.address,
+            amount: coinBridgeParams.bridgeParams.amount,
+          })
+      ).to.emit(BridgeContract, "LiquidityCoinWithdrawn")
+          .withArgs(user1.address, coinBridgeParams.bridgeParams.amount);
+    });
+
+    it("Should be able to depositTokens and depositCoins when both sides are frozen", async function () {
+      const amount = 1000000n;
+      await registerMappings();
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      const tokenContract = await hre.ethers.getContractAt(
+          GlobalConfig.EXAMPLE_TOKEN_CONTRACT_NAME,
+          bytes32ToAddress(mapInfo.targetTokenAddress)
+      ) as any;
+      await tokenContract.transfer(emergencyAddress.address, amount);
+      await tokenContract.connect(emergencyAddress).approve(await BridgeContract.getAddress(), amount);
+
+      await freezeBothSides();
+
+      await expect(
+          BridgeContract.connect(emergencyAddress).depositTokens(typesMix.None_Unlock, amount)
+      ).to.emit(BridgeContract, "TokensDeposited")
+          .withArgs(emergencyAddress.address, bytes32ToAddress(mapInfo.targetTokenAddress), amount);
+
+      await expect(
+          BridgeContract.connect(emergencyAddress).depositCoins({ value: amount })
+      ).to.emit(BridgeContract, "CoinsDeposited")
+          .withArgs(emergencyAddress.address, amount);
+    });
+
+    it("Should be able to change configuration, roles and implementation when both sides are frozen", async function () {
+      await freezeBothSides();
+
+      await expect(
+          BridgeContract.connect(multisigAddress).setDailyLimit(hre.ethers.ZeroHash, relayerAddress.address, 1000n)
+      ).to.emit(BridgeContract, "DailyLimitSet");
+
+      await expect(
+          BridgeContract.connect(multisigAddress).setGasLimit(100_000n)
+      ).to.emit(BridgeContract, "GasLimitSet");
+
+      const {contract} = await coreDeployment.deployUUPSProxy(
+          IS_LOCALHOST,
+          GlobalConfig.MAIN_UTILS_ROUTE + "mapper/" + GlobalConfig.MAPPER_CONTRACT_NAME + ".sol:" + GlobalConfig.MAPPER_CONTRACT_NAME,
+          deployer,
+          'initialize',
+          mapperInitParams
+      );
+      await expect(
+          BridgeContract.connect(multisigAddress).changeMapperAddress(await contract.getAddress())
+      ).to.emit(BridgeContract, "MapperAddressChanged");
+
+      await expect(
+          BridgeContract.connect(multisigAddress).revokeRole(RELAYER_ROLE, relayerAddress.address)
+      ).to.emit(BridgeContract, "RoleRevoked");
+
+      const BridgeTest =
+          await hre.ethers.getContractFactory(GlobalConfig.BRIDGE_TEST_CONTRACT_NAME);
+      const upgraded = await hre.upgrades.upgradeProxy(
+          BridgeContract.target,
+          BridgeTest.connect(multisigAddress)
+      );
+      expect(await (upgraded as unknown as BridgeTest).depositsPaused()).to.be.equal(true);
+    });
+
+  });
+
+  describe("Freeze interface", async function () {
+
+    // The calls and events the pause service is built against. USDTBridge publishes the same
+    // fragments under the same selectors and topics, so one service freezes both contracts with the
+    // same calldata.
+    const FREEZE_INTERFACE = new Interface([
+      "function setDepositsPaused(bool paused)",
+      "function setWithdrawalsPaused(bool paused)",
+      "function depositsPaused() view returns (bool)",
+      "function withdrawalsPaused() view returns (bool)",
+      "function PAUSER_ROLE() view returns (bytes32)",
+      "function hasRole(bytes32 role, address account) view returns (bool)",
+      "event DepositsPausedSet(address indexed account, bool indexed paused)",
+      "event WithdrawalsPausedSet(address indexed account, bool indexed paused)"
+    ]);
+
+    it("Should keep the selectors, event topics and role of the freeze interface", async function () {
+      const bridgeInterface: Interface = BridgeContract.interface;
+
+      FREEZE_INTERFACE.forEachFunction((publishedFragment) => {
+        const fragment = bridgeInterface.getFunction(publishedFragment.format("sighash"));
+
+        expect(fragment, publishedFragment.format("sighash")).to.not.be.null;
+        expect(fragment!.selector).to.equal(publishedFragment.selector);
+      });
+
+      FREEZE_INTERFACE.forEachEvent((publishedFragment) => {
+        const fragment = bridgeInterface.getEvent(publishedFragment.name)!;
+
+        expect(fragment.topicHash).to.equal(publishedFragment.topicHash);
+        expect(fragment.format("full")).to.equal(publishedFragment.format("full"));
+      });
+
+      expect(FREEZE_INTERFACE.getFunction("setDepositsPaused")!.selector).to.equal("0x1c481e2d");
+      expect(FREEZE_INTERFACE.getFunction("setWithdrawalsPaused")!.selector).to.equal("0xb6737162");
+      expect(FREEZE_INTERFACE.getFunction("depositsPaused")!.selector).to.equal("0x60da3e83");
+      expect(FREEZE_INTERFACE.getFunction("withdrawalsPaused")!.selector).to.equal("0xe9f2838e");
+      expect(FREEZE_INTERFACE.getEvent("DepositsPausedSet")!.topicHash)
+          .to.equal("0xeb42619f0dc209ac4a718f07efe6bc4199f0782ce8557866622b51a3c2ac725a");
+      expect(FREEZE_INTERFACE.getEvent("WithdrawalsPausedSet")!.topicHash)
+          .to.equal("0xfaf4ae8aeb185bf6b4d9cb33603f7ee4b5af81f45af724596765990e0d7057b6");
+      expect(await BridgeContract.PAUSER_ROLE())
+          .to.equal("0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a");
+    });
+
+    it("Should freeze and unfreeze both sides through calldata encoded with the freeze interface", async function () {
+      const bridgeAddress = await BridgeContract.getAddress();
+
+      await grantPauserRole();
+
+      for (const [setter, getter, event] of [
+        ["setDepositsPaused", "depositsPaused", "DepositsPausedSet"],
+        ["setWithdrawalsPaused", "withdrawalsPaused", "WithdrawalsPausedSet"]
+      ]) {
+        await expect(pauserAddress.sendTransaction({
+          to: bridgeAddress,
+          data: FREEZE_INTERFACE.encodeFunctionData(setter, [true])
+        })).to.emit(BridgeContract, event).withArgs(pauserAddress.address, true);
+
+        const frozen = await hre.ethers.provider.call({
+          to: bridgeAddress,
+          data: FREEZE_INTERFACE.encodeFunctionData(getter)
+        });
+
+        expect(FREEZE_INTERFACE.decodeFunctionResult(getter, frozen)[0]).to.be.true;
+
+        await expect(pauserAddress.sendTransaction({
+          to: bridgeAddress,
+          data: FREEZE_INTERFACE.encodeFunctionData(setter, [false])
+        })).to.emit(BridgeContract, event).withArgs(pauserAddress.address, false);
+      }
+    });
+
+  });
+
+  describe("setGasLimit", async function () {
+
+    it("Should allow MULTISIG to set the gas limit on a fresh contract", async function () {
+      await deployBridgeWithoutGasLimit();
+
+      await expect(
+          BridgeContract.connect(multisigAddress).setGasLimit(GlobalConfig.GAS_LIMIT_50_000)
+      ).to.emit(BridgeContract, "GasLimitSet")
+          .withArgs(multisigAddress.address, GlobalConfig.GAS_LIMIT_50_000, 0n);
+
+      expect(await BridgeContract.gasLimit()).to.be.equal(GlobalConfig.GAS_LIMIT_50_000);
+    });
+
+    it("Should allow MULTISIG to update the gas limit", async function () {
+      const newGasLimit = 100_000n;
+
+      await expect(
+          BridgeContract.connect(multisigAddress).setGasLimit(newGasLimit)
+      ).to.emit(BridgeContract, "GasLimitSet")
+          .withArgs(multisigAddress.address, newGasLimit, GlobalConfig.GAS_LIMIT_50_000);
+
+      expect(await BridgeContract.gasLimit()).to.be.equal(newGasLimit);
+    });
+
+    it("Should fail setGasLimit if sender has NOT MULTISIG role", async function () {
+      for (const account of [user1, emergencyAddress, relayerAddress]) {
+        await expect(
+            BridgeContract.connect(account).setGasLimit(100_000n)
+        ).to.be.revertedWith(`AccessControl: account ${account.address.toLowerCase()} is missing role ${MULTISIG_ROLE}`);
+      }
+
+      expect(await BridgeContract.gasLimit()).to.be.equal(GlobalConfig.GAS_LIMIT_50_000);
+    });
+
+    it("Should fail setGasLimit with zero gas limit", async function () {
+      await expect(
+          BridgeContract.connect(multisigAddress).setGasLimit(0n)
+      ).to.be.revertedWith("Bridge: Cannot be zero");
+    });
+
+    it("Should fail receiveTokens Coins while the gas limit is not set", async function () {
+      await deployBridgeWithoutGasLimit();
+      await registerMappings();
+      await chargeCoinsBridgeContract();
+
+      const bridgeParams = await setBridgeParams(typesMix.None_Unlock, undefined, undefined, true);
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(bridgeParams.bridgeParams.mapId);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            hre.ethers.encodeBytes32String("externalId"),
+            bridgeParams.bridgeParams.mapId,
+            1000n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.be.revertedWith("Bridge: Gas limit must be set");
+    });
+
+    it("Should receiveTokens Tokens while the gas limit is not set", async function () {
+      await deployBridgeWithoutGasLimit();
+      await registerMappings();
+      await chargeTokensBridgeContract();
+
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(typesMix.None_Unlock);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            hre.ethers.encodeBytes32String("externalId"),
+            typesMix.None_Unlock,
+            1000n,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            hre.ethers.zeroPadValue(user2.address, 32)
+          ])
+      ).to.emit(BridgeContract, "Withdrawal");
+    });
+
+    it("Should withdrawGasAccumulated while the gas limit is not set", async function () {
+      await deployBridgeWithoutGasLimit();
+      await registerMappings();
+      await bridgeTokens(await setBridgeParams());
+      const gasAccumulated = await BridgeContract.gasAccumulated();
+
+      await expect(
+          BridgeContract.connect(emergencyAddress).withdrawGasAccumulated()
+      ).to.emit(BridgeContract, "GasAccumulatedWithdrawn")
+          .withArgs(emergencyAddress.address, gasAccumulated);
+    });
+
+    it("Should withdrawCoinLiquidity while the gas limit is not set", async function () {
+      await deployBridgeWithoutGasLimit();
+      await registerMappings();
+      await chargeCoinsBridgeContract();
+
+      await expect(
+          BridgeContract.connect(multisigAddress).withdrawCoinLiquidity({
+            recipientAddress: user1.address,
+            amount: 1000n,
+          })
+      ).to.emit(BridgeContract, "LiquidityCoinWithdrawn")
+          .withArgs(user1.address, 1000n);
+    });
+
+    it("Should cap the gas forwarded to the receiveTokens Coins recipient", async function () {
+      await registerMappings();
+      await chargeCoinsBridgeContract();
+
+      const gasToBurn = 100_000n;
+      const receiver: any = await deployGasConsumingReceiver(gasToBurn);
+      const receiverBytes32 = hre.ethers.zeroPadValue(await receiver.getAddress(), 32);
+      const amount = 1000n;
+
+      const bridgeParams = await setBridgeParams(typesMix.None_Unlock, undefined, undefined, true);
+      const mapInfo: IMapper.MapInfo = await MapperContract.mapInfo(bridgeParams.bridgeParams.mapId);
+      await setDailyLimitForReceiveTokens(mapInfo);
+
+      // The transaction itself has plenty of gas, only the forwarded part is capped
+      await expect(
+          BridgeContract.connect(relayerAddress).receiveTokens([
+            hre.ethers.encodeBytes32String("externalId1"),
+            bridgeParams.bridgeParams.mapId,
+            amount,
+            hre.ethers.zeroPadValue(user1.address, 32),
+            receiverBytes32
+          ], { gasLimit: 5_000_000n })
+      ).to.be.revertedWith("Bridge: Failed to send coins");
+
+      await BridgeContract.connect(multisigAddress).setGasLimit(gasToBurn + GlobalConfig.GAS_LIMIT_50_000);
+
+      const receiveTokensTransaction = await BridgeContract.connect(relayerAddress).receiveTokens([
+        hre.ethers.encodeBytes32String("externalId2"),
+        bridgeParams.bridgeParams.mapId,
+        amount,
+        hre.ethers.zeroPadValue(user1.address, 32),
+        receiverBytes32
+      ]);
+
+      await expect(receiveTokensTransaction).to.changeEtherBalances(
+          [receiver, BridgeContract],
+          [amount, -amount],
+      );
+    });
+
+    it("Should not cap the gas forwarded to the withdrawCoinLiquidity recipient", async function () {
+      await registerMappings();
+      await chargeCoinsBridgeContract();
+
+      // Burns twice the configured gas limit, which only succeeds if the call is not capped
+      const receiver: any = await deployGasConsumingReceiver(GlobalConfig.GAS_LIMIT_50_000 * 2n);
+      const amount = 1000n;
+
+      const withdrawCoinLiquidityTransaction = await BridgeContract.connect(multisigAddress).withdrawCoinLiquidity({
+        recipientAddress: await receiver.getAddress(),
+        amount: amount,
+      });
+
+      await expect(withdrawCoinLiquidityTransaction).to.changeEtherBalances(
+          [receiver, BridgeContract],
+          [amount, -amount],
+      );
+    });
+
+  });
+
 
 });
